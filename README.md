@@ -21,6 +21,26 @@ Once thought4j is installed, clone and build jtminer.
 
 The build will produce a shaded jar file in the target directory of the repository.  
 
+### Cuckoo Cycle v2 (Thought Core v0.18.5+) ###
+Thought Core v0.18.5 activates Cuckoo Cycle v2 (`graphSize = 29`, strict `edgemask` bound, `cuckooPowLimitV2 = 0x2100ffff`, ASERT-2d + live time-based difficulty decay).
+
+Build the native Tromp `mean.hpp` solver + JNI library (`libthought_cuckoo_jni.so`):
+
+```bash
+cd native
+make AVX2=1 jni JAVA_HOME=/path/to/jdk   # set AVX2=0 for non-AVX2 CPUs
+```
+
+Run `jtminer` with `-Djava.library.path=native` (or `-Dthought.cuckoo.lib=/abs/path/to/libthought_cuckoo_jni.so`):
+
+```bash
+java -Djava.library.path=native -jar target/jtminer-0.5-jar-with-dependencies.jar \
+  --host localhost --port 10617 --user someusername --password somepassword \
+  --coinbase-addr <your-address> --threads 8
+```
+
+`jtminer` auto-detects `cuckoo_version` and `graphsize` from `getblocktemplate` (seamless pre-fork v1 → post-fork v2 transition) and refreshes work immediately whenever `bits` changes during time-based difficulty decay. Use `--graphsize <N>` to override for regtest/devnet testing.
+
 ### Running ###
 Mining with jtminer requires a running Thought wallet or Thought daemon with the RPC server enabled.  Binary distributions of a daemon and wallet can be found at https://github.com/thoughtnetwork/thought-wallet.
 

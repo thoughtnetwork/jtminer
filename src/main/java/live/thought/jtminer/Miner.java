@@ -45,6 +45,8 @@ import org.apache.commons.cli.ParseException;
 
 import live.thought.jtminer.algo.Cuckoo;
 import live.thought.jtminer.algo.CuckooSolve;
+import live.thought.jtminer.algo.NativeMeanSolver;
+import live.thought.jtminer.algo.SHA256d;
 import live.thought.jtminer.data.BlockImpl;
 import live.thought.jtminer.util.Console;
 import live.thought.thought4j.ThoughtRPCClient;
@@ -56,7 +58,7 @@ import live.thought.thought4j.ThoughtRPCClient;
 public class Miner implements Observer
 {
   /** RELEASE VERSION */
-  public static final String               VERSION             = "v0.5";
+  public static final String               VERSION             = "v0.6-cuckoo-v2";
   /** Options for the command line parser. */
   protected static final Options           options             = new Options();
   /** The Commons CLI command line parser. */
@@ -74,6 +76,7 @@ public class Miner implements Observer
   private static final String              THREAD_PROPERTY     = "threads";
   private static final String              COINBASE_PROPERTY   = "coinbase-addr";
   private static final String              SCRIPT_PROPERTY     = "script";
+  private static final String              GRAPHSIZE_PROPERTY  = "graphsize";
   private static final String              DEBUG_OPTION        = "debug";
   private static final String              HELP_OPTION         = "help";
   private static final String              CONFIG_OPTION       = "config";
@@ -127,28 +130,17 @@ public class Miner implements Observer
     options.addOption("f", CONFIG_OPTION, true, "Configuration file to load options from.  Command line options override config file.");
     options.addOption("v", VOTING_OPTION, true, "Comma separated list of BIP-9 soft fork voting bits to set in mined blocks.");
     options.addOption("s", SCRIPT_OPTION, true, "Add an optional script to the generated coinbase transaction.  Can be used to 'sign' mined coinbase.");
+    options.addOption("g", GRAPHSIZE_PROPERTY, true, "Override Cuckoo v2 graphSize (default: auto-detected from getblocktemplate).");
 
     Console.setLevel(debugLevel);
   }
 
-  /**
-   * Constructs an instance of Miner. Protected for Singleton.
-   * 
-   * @param host
-   *          The thoughtd RPC host
-   * @param port
-   *          The thoughtd RPC port
-   * @param user
-   *          The thoughtd RPC username
-   * @param pass
-   *          The thoughtd RPC password
-   * @param coinbase
-   *          The address to assign coinbase transactions to
-   * @param nThread
-   *          The number of solver threads to use. Will default to the number of
-   *          available CPUs.
-   */
   protected Miner(String host, int port, String user, String pass, String coinbase, int nThread, List<Integer> voteBits, String script)
+  {
+    this(host, port, user, pass, coinbase, nThread, voteBits, script, 0);
+  }
+
+  protected Miner(String host, int port, String user, String pass, String coinbase, int nThread, List<Integer> voteBits, String script, int overrideGraphSize)
   {
     Console.output(String.format("@|bg_blue,fg_white jtminer %s: A Java block miner for Thought Network.|@", VERSION));
     Miner.instance = this;
@@ -169,7 +161,7 @@ public class Miner implements Observer
       client = new ThoughtRPCClient(url);
 
       // Poller thread gets its own connection
-      poller = new Poller(new ThoughtRPCClient(url), voteBits);
+      poller = new Poller(new ThoughtRPCClient(url), voteBits, overrideGraphSize);
       Thread t = new Thread(poller);
       poller.addObserver(this);
       t.setPriority(Thread.MIN_PRIORITY);
@@ -329,49 +321,121 @@ public class Miner implements Observer
     moreElectricity = true;
     Console.output("Using " + nThreads + " threads.");
 
-    while (moreElectricity)
+    NativeMeanSolver nativeSolver = null;
+    SHA256d nativeHasher = new SHA256d(32);
+
+    try
     {
-      ArrayList<Thread> threads = new ArrayList<Thread>(nThreads);
-      if (null != curWork)
+      while (moreElectricity)
       {
-        Console.debug(String.format("Target: %064x", curWork.getTarget()), 2);
-        Console.debug("Starting " + nThreads + " solvers.", 2);
-
-        BlockImpl block = curWork.getBlock();
-        int blockNonce = cycleIndex.getAndIncrement();
-        block.setNonce(blockNonce);
-        CuckooSolve solve = new CuckooSolve(block.getHeader(), Cuckoo.NNODES, nThreads);
-        for (int n = 0; n < nThreads; n++)
+        Work activeWork = curWork;
+        if (null != activeWork)
         {
-          Solver solver = new Solver(client, curWork, cycleIndex.getAndIncrement(), solve);
-          solver.addObserver(Miner.getInstance());
-          Miner.getInstance().getPoller().addObserver(solver);
+          Console.debug(String.format("Target: %064x", activeWork.getTarget()), 2);
 
-          Thread t = new Thread(solver);
-          threads.add(t);
-          t.start();
+          if (activeWork.isCuckooV2())
+          {
+            int gs = activeWork.getGraphSize();
+            if (nativeSolver == null || nativeSolver.getGraphSize() != gs)
+            {
+              if (nativeSolver != null)
+              {
+                nativeSolver.close();
+              }
+              nativeSolver = new NativeMeanSolver(gs, nThreads);
+              Console.output(String.format("@|green Initialized native Cuckoo v2 mean.hpp solver (graphsize=%d, threads=%d)|@", gs, nThreads));
+            }
+
+            BlockImpl block = activeWork.getBlock();
+            int blockNonce = cycleIndex.getAndIncrement();
+            block.setNonce(blockNonce);
+            byte[] header = block.getHeader();
+
+            Cuckoo graph = new Cuckoo(header, gs, true);
+            int[] packed = nativeSolver.solvePacked(graph.getHeaderHash(), 4);
+            incrementCycles();
+
+            if (packed != null && packed.length >= Cuckoo.PROOFSIZE && activeWork == curWork)
+            {
+              int nSols = packed.length / Cuckoo.PROOFSIZE;
+              for (int s = 0; s < nSols && activeWork == curWork; s++)
+              {
+                int[] soln = new int[Cuckoo.PROOFSIZE];
+                System.arraycopy(packed, s * Cuckoo.PROOFSIZE, soln, 0, Cuckoo.PROOFSIZE);
+                incrementSolutions();
+                if (graph.verify(soln))
+                {
+                  try
+                  {
+                    if (activeWork.meetsTarget(blockNonce, soln, nativeHasher))
+                    {
+                      Console.debug("Trying to submit Cuckoo v2 block.", 2);
+                      boolean success = activeWork.submit(client, soln);
+                      update(null, success ? Notification.POW_TRUE : Notification.POW_FALSE);
+                      break;
+                    }
+                  }
+                  catch (Exception e)
+                  {
+                    Console.output(e.toString());
+                  }
+                }
+                else
+                {
+                  incrementErrors();
+                }
+              }
+            }
+            continue;
+          }
+
+          // Pre-fork Cuckoo v1 Java solver path (unchanged for smooth fork transition)
+          ArrayList<Thread> threads = new ArrayList<Thread>(nThreads);
+          Console.debug("Starting " + nThreads + " solvers.", 2);
+
+          BlockImpl block = activeWork.getBlock();
+          int blockNonce = cycleIndex.getAndIncrement();
+          block.setNonce(blockNonce);
+          CuckooSolve solve = new CuckooSolve(block.getHeader(), Cuckoo.NNODES, nThreads);
+          for (int n = 0; n < nThreads; n++)
+          {
+            Solver solver = new Solver(client, activeWork, cycleIndex.getAndIncrement(), solve);
+            solver.addObserver(Miner.getInstance());
+            Miner.getInstance().getPoller().addObserver(solver);
+
+            Thread t = new Thread(solver);
+            threads.add(t);
+            t.start();
+          }
+
+          for (Thread t : threads)
+          {
+            try
+            {
+              t.join();
+            }
+            catch (InterruptedException e)
+            {
+              // Swallow
+            }
+          }
         }
-
-        for (Thread t : threads)
+        // Wait a bit for some work
+        try
         {
-          try
-          {
-            t.join();
-          }
-          catch (InterruptedException e)
-          {
-            // Swallow
-          }
+          Thread.sleep(1000);
+        }
+        catch (InterruptedException e)
+        {
+          // quiet
         }
       }
-      // Wait a bit for some work
-      try
+    }
+    finally
+    {
+      if (nativeSolver != null)
       {
-        Thread.sleep(1000);
-      }
-      catch (InterruptedException e)
-      {
-        // quiet
+        nativeSolver.close();
       }
     }
   }
@@ -449,6 +513,10 @@ public class Miner implements Observer
       {
         props.setProperty(SCRIPT_OPTION, commandLine.getOptionValue(SCRIPT_OPTION));
       }
+      if (commandLine.hasOption(GRAPHSIZE_PROPERTY))
+      {
+        props.setProperty(GRAPHSIZE_PROPERTY, commandLine.getOptionValue(GRAPHSIZE_PROPERTY));
+      }
       
       host = props.getProperty(HOST_PROPERTY, DEFAULT_HOST);
       port = Integer.parseInt(props.getProperty(PORT_PROPERTY, DEFAULT_PORT));
@@ -456,6 +524,7 @@ public class Miner implements Observer
       pass = props.getProperty(PASS_PROPERTY, DEFAULT_PASS);
       coinbase = props.getProperty(COINBASE_PROPERTY);
       script = props.getProperty(SCRIPT_PROPERTY);
+      int overrideGraphSize = Integer.parseInt(props.getProperty(GRAPHSIZE_PROPERTY, "0"));
       if (null == coinbase)
       {
         Console.output("@|red No coinbase address specified.|@");
@@ -481,7 +550,7 @@ public class Miner implements Observer
         }     
       }
       
-      Miner miner = new Miner(host, port, user, pass, coinbase, nThread, voting, script);
+      Miner miner = new Miner(host, port, user, pass, coinbase, nThread, voting, script, overrideGraphSize);
       miner.run();
       Console.end();
     }

@@ -23,8 +23,10 @@
 package live.thought.jtminer;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.security.AccessControlException;
 import java.util.List;
+import java.util.Map;
 import java.util.Observable;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -35,15 +37,17 @@ import live.thought.thought4j.ThoughtClientInterface.BlockTemplate;
 
 public class Poller extends Observable implements Runnable
 {
-  protected long                   retryPause      = 10000;
+  protected long                   retryPause       = 10000;
   protected ThoughtClientInterface client;
 
-  protected AtomicBoolean          moreElectricity = new AtomicBoolean(false);
-  protected Work                   currentWork     = null;
-  protected long                   currentHeight   = 0;
-  protected int[]                  workMutex       = new int[0];
-  
+  protected AtomicBoolean          moreElectricity  = new AtomicBoolean(false);
+  protected Work                   currentWork      = null;
+  protected long                   currentHeight    = 0;
+  protected String                 currentBits      = null;
+  protected int[]                  workMutex        = new int[0];
+
   protected List<Integer>          voteBits;
+  protected int                    overrideGraphSize = 0;
 
   public Poller(ThoughtClientInterface client)
   {
@@ -54,6 +58,48 @@ public class Poller extends Observable implements Runnable
   {
     this.client = client;
     this.voteBits = voteBits;
+  }
+
+  public Poller(ThoughtClientInterface client, List<Integer> voteBits, int overrideGraphSize)
+  {
+    this.client = client;
+    this.voteBits = voteBits;
+    this.overrideGraphSize = overrideGraphSize;
+  }
+
+  private static int readTemplateInt(BlockTemplate bl, String key, int defaultVal)
+  {
+    try
+    {
+      // thought4j BlockTemplate implementation extends MapWrapper with field "m"
+      Class<?> cls = bl.getClass();
+      while (cls != null)
+      {
+        try
+        {
+          Field f = cls.getDeclaredField("m");
+          f.setAccessible(true);
+          Object mapObj = f.get(bl);
+          if (mapObj instanceof Map)
+          {
+            Object val = ((Map<?, ?>) mapObj).get(key);
+            if (val instanceof Number)
+            {
+              return ((Number) val).intValue();
+            }
+          }
+          break;
+        }
+        catch (NoSuchFieldException nsfe)
+        {
+          cls = cls.getSuperclass();
+        }
+      }
+    }
+    catch (Exception ignored)
+    {
+    }
+    return defaultVal;
   }
 
   public synchronized void shutdown()
@@ -100,13 +146,27 @@ public class Poller extends Observable implements Runnable
             notifyObservers(Notification.LONG_POLLING_ENABLED);
             notified = true;
           }
-          if (bl.height() > currentHeight)
+          String newBits = bl.bits();
+          boolean heightChanged = (bl.height() != currentHeight);
+          boolean bitsChanged = (newBits != null && !newBits.equals(currentBits));
+          if (heightChanged || bitsChanged)
           {
-            setChanged();
-            notifyObservers(Notification.NEW_BLOCK_DETECTED);
-            Console.output(String.format("@|cyan Current block is %d|@", bl.height()));
+            if (heightChanged)
+            {
+              setChanged();
+              notifyObservers(Notification.NEW_BLOCK_DETECTED);
+            }
+            int cuckooVer = readTemplateInt(bl, "cuckoo_version", 1);
+            int graphSize = readTemplateInt(bl, "graphsize", cuckooVer >= 2 ? 29 : 24);
+            if (overrideGraphSize > 0)
+            {
+              graphSize = overrideGraphSize;
+              cuckooVer = 2;
+            }
+            Console.output(String.format("@|cyan Block %d (cuckoo v%d, graphsize=%d, bits=%s)|@",
+                bl.height(), cuckooVer, graphSize, newBits));
 
-            Work w = new Work(bl);
+            Work w = new Work(bl, cuckooVer, graphSize);
             if (null != voteBits)
             {
               BlockImpl b = w.getBlock();
@@ -119,6 +179,7 @@ public class Poller extends Observable implements Runnable
             {
               currentWork = w;
               currentHeight = bl.height();
+              currentBits = newBits;
             }
             setChanged();
             notifyObservers(Notification.NEW_WORK);

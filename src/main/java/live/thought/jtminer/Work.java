@@ -44,6 +44,9 @@ public class Work
 
   long                        height;
   private BigInteger          target;
+  private String              bitsHex;
+  private int                 cuckooVersion = 1;
+  private int                 graphSize     = 24;
 
   private BlockImpl           block;
   private CoinbaseTransaction coinbaseTransaction;
@@ -52,6 +55,14 @@ public class Work
 
   public Work(BlockTemplate blt)
   {
+    this(blt, 1, 24);
+  }
+
+  public Work(BlockTemplate blt, int cuckooVersion, int graphSize)
+  {
+    this.cuckooVersion = cuckooVersion;
+    this.graphSize = graphSize;
+    this.bitsHex = blt.bits();
     height = blt.height();
     block = new BlockImpl(blt);
     coinbaseTransaction = new CoinbaseTransaction(blt.height(), blt.coinbasevalue(), Miner.getInstance().getCoinbaseAddress());
@@ -95,7 +106,8 @@ public class Work
     
     block.setCoinbaseTransaction(coinbaseTransaction);
 
-    BigInteger lBits = new BigInteger(DataUtils.hexStringToByteArray(blt.bits()));
+    // Use unsigned BigInteger(1, ...) so Cuckoo v2 targets up to 0x2100ffff (0xffff0000...) decode cleanly
+    BigInteger lBits = new BigInteger(1, DataUtils.hexStringToByteArray(blt.bits()));
     target = DataUtils.decodeCompactBits(lBits.longValue());    
     LOG.setLevel(Level.ALL);
   }
@@ -138,16 +150,9 @@ public class Work
     hasher.update(DataUtils.hexStringToByteArray(sb.toString()));
     byte[] hash = hasher.doubleDigest();
 
-    BigInteger hashValue = new BigInteger(DataUtils.reverseBytes(hash));
-    
-    if (hashValue.compareTo(BigInteger.ZERO) == -1)
-    {
-      retval = false;
-    }
-    else
-    {
-      retval = (hashValue.compareTo(target) == 1) ? false : true; 
-    }
+    // Unsigned 256-bit comparison: Cuckoo v2 targets up to 0xffff0000... allow MSB >= 0x80
+    BigInteger hashValue = new BigInteger(1, DataUtils.reverseBytes(hash));
+    retval = (hashValue.compareTo(target) <= 0);
     
     return retval;  
   }
@@ -160,6 +165,26 @@ public class Work
   public BigInteger getTarget()
   {
     return target;
+  }
+
+  public String getBitsHex()
+  {
+    return bitsHex;
+  }
+
+  public int getCuckooVersion()
+  {
+    return cuckooVersion;
+  }
+
+  public int getGraphSize()
+  {
+    return graphSize;
+  }
+
+  public boolean isCuckooV2()
+  {
+    return cuckooVersion >= 2;
   }
 
 }
