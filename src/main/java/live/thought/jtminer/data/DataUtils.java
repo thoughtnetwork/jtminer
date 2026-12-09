@@ -297,6 +297,10 @@ public class DataUtils
  
  public static byte[] addressToScript(String addr)
  {
+   byte[] pqScript = Bech32m.decodeP2PQHScript(addr);
+   if (pqScript != null) {
+     return pqScript;
+   }
    byte[] retval = null;
 
    byte[] addrbin = base58ToBytes(addr);
@@ -310,6 +314,7 @@ public class DataUtils
         retval[1] = (byte) 0x14;  /* push 20 bytes */
         System.arraycopy(addrbin, 1, retval, 2, 20);
         retval[22] = (byte)0x87;  /* OP_EQUAL */
+        break;
      default:
         retval = new byte[25];
         retval[0] = (byte) 0x76;  /* OP_DUP */

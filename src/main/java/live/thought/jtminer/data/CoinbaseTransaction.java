@@ -141,8 +141,11 @@ public class CoinbaseTransaction implements Hexable
   public byte[] getHex()
   {
     ByteArray cbtx = new ByteArray();
-    cbtx.append(DataUtils.hexStringToByteArray(String.format("%04X", Integer.reverseBytes(version))), 0, 2);
-    cbtx.append(DataUtils.hexStringToByteArray(String.format("%04X", Integer.reverseBytes(type))), 0, 2);
+    boolean hasPayload = (null != extraPayload && !extraPayload.isEmpty());
+    int txVersion = hasPayload ? version : 1;
+    int txType = hasPayload ? type : 0;
+    cbtx.append(DataUtils.hexStringToByteArray(String.format("%04X", Integer.reverseBytes(txVersion))), 0, 2);
+    cbtx.append(DataUtils.hexStringToByteArray(String.format("%04X", Integer.reverseBytes(txType))), 0, 2);
     cbtx.append((byte) 0x01);
     
     byte[] empty = new byte[32];
@@ -234,8 +237,8 @@ public class CoinbaseTransaction implements Hexable
     byte[] loc = { 0x00, 0x00, 0x00, 0x00 };
     cbtx.append(loc);
     
-    // Extra payload
-    if (null != extraPayload)
+    // Extra payload (only present for DIP-3 special tx version >= 3)
+    if (hasPayload)
     {
       val = DataUtils.hexStringToByteArray(extraPayload);
       len = DataUtils.encodeCompact(val.length);
