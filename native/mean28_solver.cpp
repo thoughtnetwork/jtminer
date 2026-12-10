@@ -18,6 +18,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32) || defined(__MINGW32__)
+#include <sys/param.h>
+#endif
 #include <vector>
 #include <x86intrin.h>
 
@@ -32,6 +35,10 @@
 #endif
 
 // Silence upstream mean.hpp diagnostic printf calls inside library builds
+// and undefine MinGW's <limits.h> MAXPATHLEN macro before mean.hpp's constant
+#ifdef MAXPATHLEN
+#undef MAXPATHLEN
+#endif
 #define printf(...) ((void)0)
 #include "vendor/cuckoo/cuckoo/mean.hpp"
 #undef printf
