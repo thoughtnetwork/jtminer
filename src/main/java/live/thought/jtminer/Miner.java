@@ -87,9 +87,11 @@ public class Miner implements Observer
   /** Performance metrics */
   private long                             lastWorkTime        = 0L;
   private long                             lastWorkCycles      = 0L;
+  private long                             lastWorkGraphs      = 0L;
   private long                             lastWorkSolutions   = 0L;
   private long                             lastWorkErrors;
   private AtomicLong                       cycles              = new AtomicLong(0L);
+  private AtomicLong                       graphs              = new AtomicLong(0L);
   private AtomicLong                       errors              = new AtomicLong(0L);
   private AtomicLong                       solutions           = new AtomicLong(0L);
   private long                             attempted           = 0L;
@@ -217,6 +219,11 @@ public class Miner implements Observer
     cycles.incrementAndGet();
   }
 
+  public void incrementGraphs()
+  {
+    graphs.incrementAndGet();
+  }
+
   public void incrementSolutions()
   {
     solutions.incrementAndGet();
@@ -295,19 +302,38 @@ public class Miner implements Observer
 
   protected void report()
   {
+    long now = System.currentTimeMillis();
+    long totalCycles = cycles.get();
+    long totalGraphs = graphs.get();
+    long totalErrors = errors.get();
+    long totalSolutions = solutions.get();
     if (lastWorkTime > 0L)
     {
-      long currentCycles = cycles.get() - lastWorkCycles;
-      long currentErrors = errors.get() - lastWorkErrors;
-      long currentSolutions = solutions.get() - lastWorkSolutions;
-      float speed = (float) currentCycles / Math.max(1, System.currentTimeMillis() - lastWorkTime);
-      Console.output(String.format("%d cycles, %d solutions, %d errors, %.2f kilocycles/sec", currentCycles, currentSolutions,
-          currentErrors, speed));
+      long elapsedMs = Math.max(1L, now - lastWorkTime);
+      long currentCycles = totalCycles - lastWorkCycles;
+      long currentGraphs = totalGraphs - lastWorkGraphs;
+      long currentErrors = totalErrors - lastWorkErrors;
+      long currentSolutions = totalSolutions - lastWorkSolutions;
+      Work w = curWork;
+      boolean isV2 = (w != null && w.isCuckooV2());
+      if (currentGraphs > 0L || (isV2 && currentCycles == 0L))
+      {
+        double gps = (currentGraphs * 1000.0) / elapsedMs;
+        Console.output(String.format("%d graphs, %d solutions, %d errors, %.2f graphs/sec",
+            currentGraphs, currentSolutions, currentErrors, gps));
+      }
+      else
+      {
+        float speed = (float) currentCycles / elapsedMs;
+        Console.output(String.format("%d cycles, %d solutions, %d errors, %.2f kilocycles/sec",
+            currentCycles, currentSolutions, currentErrors, speed));
+      }
     }
-    lastWorkTime = System.currentTimeMillis();
-    lastWorkCycles = cycles.get();
-    lastWorkErrors = errors.get();
-    lastWorkSolutions = solutions.get();
+    lastWorkTime = now;
+    lastWorkCycles = totalCycles;
+    lastWorkGraphs = totalGraphs;
+    lastWorkErrors = totalErrors;
+    lastWorkSolutions = totalSolutions;
   }
 
   protected static void usage()
@@ -353,7 +379,7 @@ public class Miner implements Observer
 
             Cuckoo graph = new Cuckoo(header, gs, true);
             int[] packed = nativeSolver.solvePacked(graph.getHeaderHash(), 4);
-            incrementCycles();
+            incrementGraphs();
 
             if (packed != null && packed.length >= Cuckoo.PROOFSIZE && activeWork == curWork)
             {
