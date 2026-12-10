@@ -27,6 +27,12 @@
 #ifndef EDGEBITS
 #define EDGEBITS 28
 #endif
+#ifndef BIGEPS
+// EDGEBITS=28 has NZ=16384 (half of EDGEBITS=29's 32768), so Tromp's default
+// BIGEPS=3/64 is only 6.0 sigma (~1 bucket overflow per ~60k graphs).
+// BIGEPS=5/64 raises headroom to 10.0 sigma (<1e-19/graph) for +32 MB RAM.
+#define BIGEPS 5/64
+#endif
 #ifndef PROOFSIZE
 #define PROOFSIZE 42
 #endif
