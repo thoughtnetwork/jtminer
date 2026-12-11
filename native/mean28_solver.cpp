@@ -59,8 +59,13 @@ extern "C" {
 
 void* thought_mean28_create(uint32_t nthreads) {
     if (nthreads == 0) nthreads = 1;
-    // 68 trimming rounds is Tromp's default for EDGEBITS < 30; showcycle=true to recover nonces
-    return new solver_ctx(nthreads, 68, false, true);
+    if (nthreads > NX) nthreads = NX;
+    try {
+        // 68 trimming rounds is Tromp's default for EDGEBITS < 30; showcycle=true to recover nonces
+        return new solver_ctx(nthreads, 68, false, true);
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 int thought_mean28_solve(void* handle,
@@ -70,30 +75,40 @@ int thought_mean28_solve(void* handle,
     if (!handle || !sha256_key || (!out_sols && max_sols > 0)) {
         return -1;
     }
-    auto* ctx = static_cast<solver_ctx*>(handle);
+    try {
+        auto* ctx = static_cast<solver_ctx*>(handle);
 
-    // Seed SipHash keys directly from single-SHA256(header80) (Thought consensus)
-    ctx->trimmer->sip_keys.setkeys(reinterpret_cast<const char*>(sha256_key));
-    ctx->sols.clear();
-    ctx->uxymap.reset();
+        // Seed SipHash keys directly from single-SHA256(header80) (Thought consensus)
+        ctx->trimmer->sip_keys.setkeys(reinterpret_cast<const char*>(sha256_key));
+        ctx->sols.clear();
+        ctx->uxymap.reset();
 
-    int nsols = ctx->solve();
-    int written = 0;
-    for (int s = 0; s < nsols && static_cast<uint32_t>(written) < max_sols; ++s) {
-        const word_t* prf = &ctx->sols[static_cast<size_t>(s) * PROOFSIZE];
-        if (verify(const_cast<word_t*>(prf), &ctx->trimmer->sip_keys) == POW_OK) {
-            for (int i = 0; i < PROOFSIZE; ++i) {
-                out_sols[static_cast<size_t>(written) * PROOFSIZE + i] = static_cast<uint32_t>(prf[i]);
-            }
-            ++written;
+        int nsols = ctx->solve();
+        if (nsols < 0) {
+            return -1;
         }
+        int written = 0;
+        for (int s = 0; s < nsols && static_cast<uint32_t>(written) < max_sols; ++s) {
+            const word_t* prf = &ctx->sols[static_cast<size_t>(s) * PROOFSIZE];
+            if (verify(const_cast<word_t*>(prf), &ctx->trimmer->sip_keys) == POW_OK) {
+                for (int i = 0; i < PROOFSIZE; ++i) {
+                    out_sols[static_cast<size_t>(written) * PROOFSIZE + i] = static_cast<uint32_t>(prf[i]);
+                }
+                ++written;
+            }
+        }
+        return written;
+    } catch (...) {
+        return -1;
     }
-    return written;
 }
 
 void thought_mean28_destroy(void* handle) {
     if (handle) {
-        delete static_cast<solver_ctx*>(handle);
+        try {
+            delete static_cast<solver_ctx*>(handle);
+        } catch (...) {
+        }
     }
 }
 

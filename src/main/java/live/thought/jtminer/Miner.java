@@ -372,45 +372,59 @@ public class Miner implements Observer
               Console.output(String.format("@|green Initialized native Cuckoo v2 mean.hpp solver (graphsize=%d, threads=%d)|@", gs, nThreads));
             }
 
-            BlockImpl block = activeWork.getBlock();
-            int blockNonce = cycleIndex.getAndIncrement();
-            block.setNonce(blockNonce);
-            byte[] header = block.getHeader();
-
-            Cuckoo graph = new Cuckoo(header, gs, true);
-            int[] packed = nativeSolver.solvePacked(graph.getHeaderHash(), 4);
-            incrementGraphs();
-
-            if (packed != null && packed.length >= Cuckoo.PROOFSIZE && activeWork == curWork)
+            try
             {
-              int nSols = packed.length / Cuckoo.PROOFSIZE;
-              for (int s = 0; s < nSols && activeWork == curWork; s++)
+              BlockImpl block = activeWork.getBlock();
+              int blockNonce = cycleIndex.getAndIncrement();
+              block.setNonce(blockNonce);
+              byte[] header = block.getHeader();
+
+              Cuckoo graph = new Cuckoo(header, gs, true);
+              int[] packed = nativeSolver.solvePacked(graph.getHeaderHash(), 4);
+              incrementGraphs();
+
+              if (packed != null && packed.length == 0)
               {
-                int[] soln = new int[Cuckoo.PROOFSIZE];
-                System.arraycopy(packed, s * Cuckoo.PROOFSIZE, soln, 0, Cuckoo.PROOFSIZE);
-                incrementSolutions();
-                if (graph.verify(soln))
+                // Native solver safely skipped an anomalous nonce
+                incrementErrors();
+              }
+              else if (packed != null && packed.length >= Cuckoo.PROOFSIZE && activeWork == curWork)
+              {
+                int nSols = packed.length / Cuckoo.PROOFSIZE;
+                for (int s = 0; s < nSols && activeWork == curWork; s++)
                 {
-                  try
+                  int[] soln = new int[Cuckoo.PROOFSIZE];
+                  System.arraycopy(packed, s * Cuckoo.PROOFSIZE, soln, 0, Cuckoo.PROOFSIZE);
+                  incrementSolutions();
+                  if (graph.verify(soln))
                   {
-                    if (activeWork.meetsTarget(blockNonce, soln, nativeHasher))
+                    try
                     {
-                      Console.debug("Trying to submit Cuckoo v2 block.", 2);
-                      boolean success = activeWork.submit(client, soln);
-                      update(null, success ? Notification.POW_TRUE : Notification.POW_FALSE);
-                      break;
+                      if (activeWork.meetsTarget(blockNonce, soln, nativeHasher))
+                      {
+                        Console.debug("Trying to submit Cuckoo v2 block.", 2);
+                        boolean success = activeWork.submit(client, soln);
+                        update(null, success ? Notification.POW_TRUE : Notification.POW_FALSE);
+                        break;
+                      }
+                    }
+                    catch (Exception e)
+                    {
+                      Console.output(e.toString());
                     }
                   }
-                  catch (Exception e)
+                  else
                   {
-                    Console.output(e.toString());
+                    incrementErrors();
                   }
                 }
-                else
-                {
-                  incrementErrors();
-                }
               }
+            }
+            catch (Exception e)
+            {
+              incrementErrors();
+              Console.output("@|yellow Cuckoo v2 solve error (continuing): " + e.getMessage() + "|@");
+              try { Thread.sleep(250); } catch (InterruptedException ie) { /* quiet */ }
             }
             continue;
           }

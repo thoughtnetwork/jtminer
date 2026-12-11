@@ -14,6 +14,7 @@
 #include <pthread.h>
 #include <x86intrin.h>
 #include <assert.h>
+#include <atomic>
 #include <vector>
 #include <bitset>
 #include "../threads/barrier.hpp"
@@ -184,10 +185,21 @@ struct zbucket {
 #endif
     };
   };
+  bool setsize_checked(u8 const *end, u32 &out_size) {
+    const ptrdiff_t diff = end - bytes;
+    if (diff < 0 || static_cast<size_t>(diff) > BUCKETSIZE) {
+      size = 0;
+      out_size = 0;
+      return false;
+    }
+    size = static_cast<u32>(diff);
+    out_size = size;
+    return true;
+  }
   u32 setsize(u8 const *end) {
-    size = end - bytes;
-    assert(size <= BUCKETSIZE);
-    return size;
+    u32 sz = 0;
+    setsize_checked(end, sz);
+    return sz;
   }
 };
 
@@ -205,11 +217,15 @@ struct indexer {
     for (u32 x = 0; x < NX; x++)
       index[x] = foo[x][y].bytes - (u8 *)foo;
   }
-  offset_t storev(yzbucket<BUCKETSIZE> *buckets, const u32 y) {
+  offset_t storev(yzbucket<BUCKETSIZE> *buckets, const u32 y, std::atomic<bool> *aborted = nullptr) {
     u8 const *base = (u8 *)buckets;
     offset_t sumsize = 0;
-    for (u32 x = 0; x < NX; x++)
-      sumsize += buckets[x][y].setsize(base+index[x]);
+    for (u32 x = 0; x < NX; x++) {
+      u32 sz = 0;
+      if (!buckets[x][y].setsize_checked(base+index[x], sz) && aborted)
+        aborted->store(true, std::memory_order_relaxed);
+      sumsize += sz;
+    }
     return sumsize;
   }
   void matrixu(const u32 x) {
@@ -217,11 +233,15 @@ struct indexer {
     for (u32 y = 0; y < NY; y++)
       index[y] = foo[x][y].bytes - (u8 *)foo;
   }
-  offset_t storeu(yzbucket<BUCKETSIZE> *buckets, const u32 x) {
+  offset_t storeu(yzbucket<BUCKETSIZE> *buckets, const u32 x, std::atomic<bool> *aborted = nullptr) {
     u8 const *base = (u8 *)buckets;
     offset_t sumsize = 0;
-    for (u32 y = 0; y < NY; y++)
-      sumsize += buckets[x][y].setsize(base+index[y]);
+    for (u32 y = 0; y < NY; y++) {
+      u32 sz = 0;
+      if (!buckets[x][y].setsize_checked(base+index[y], sz) && aborted)
+        aborted->store(true, std::memory_order_relaxed);
+      sumsize += sz;
+    }
     return sumsize;
   }
 };
@@ -254,6 +274,7 @@ public:
   u32 ntrims;
   u32 nthreads;
   bool showall;
+  std::atomic<bool> aborted;
   trim_barrier barry;
 
 #if NSIPHASH > 4
@@ -268,30 +289,52 @@ public:
 #endif
     return newobj;
   }
+  void operator delete(void* ptr) noexcept {
+    if (!ptr) return;
+#if !defined(_WIN32)
+    free(ptr);
+#else
+    _aligned_free(ptr);
+#endif
+  }
 #endif
 
   void touch(u8 *p, const offset_t n) {
     for (offset_t i=0; i<n; i+=4096)
       *(u32 *)(p+i) = 0;
   }
-  edgetrimmer(const u32 n_threads, const u32 n_trims, const bool show_all) : barry(n_threads) {
+  edgetrimmer(const u32 n_threads, const u32 n_trims, const bool show_all)
+    : buckets(nullptr), tbuckets(nullptr), tedges(nullptr), tdegs(nullptr),
+      tzs(nullptr), tcounts(nullptr), aborted(false), barry(n_threads) {
     assert(sizeof(matrix<ZBUCKETSIZE>) == NX * sizeof(yzbucket<ZBUCKETSIZE>));
     assert(sizeof(matrix<TBUCKETSIZE>) == NX * sizeof(yzbucket<TBUCKETSIZE>));
     nthreads = n_threads;
     ntrims   = n_trims;
     showall = show_all;
-    buckets  = new yzbucket<ZBUCKETSIZE>[NX];
-    touch((u8 *)buckets, sizeof(matrix<ZBUCKETSIZE>));
-    tbuckets = new yzbucket<TBUCKETSIZE>[nthreads];
-    touch((u8 *)tbuckets, nthreads * sizeof(yzbucket<TBUCKETSIZE>));
+    try {
+      buckets  = new yzbucket<ZBUCKETSIZE>[NX];
+      touch((u8 *)buckets, sizeof(matrix<ZBUCKETSIZE>));
+      tbuckets = new yzbucket<TBUCKETSIZE>[nthreads];
+      touch((u8 *)tbuckets, nthreads * sizeof(yzbucket<TBUCKETSIZE>));
 #ifdef SAVEEDGES
-    tedges  = 0;
+      tedges  = nullptr;
 #else
-    tedges  = new zbucket32[nthreads];
+      tedges  = new zbucket32[nthreads];
 #endif
-    tdegs   = new zbucket8[nthreads];
-    tzs     = new zbucket16[nthreads];
-    tcounts = new offset_t[nthreads];
+      tdegs   = new zbucket8[nthreads];
+      tzs     = new zbucket16[nthreads];
+      tcounts = new offset_t[nthreads];
+    } catch (...) {
+      delete[] buckets;
+      delete[] tbuckets;
+      delete[] tedges;
+      delete[] tdegs;
+      delete[] tzs;
+      delete[] tcounts;
+      buckets = nullptr; tbuckets = nullptr; tedges = nullptr;
+      tdegs = nullptr; tzs = nullptr; tcounts = nullptr;
+      throw;
+    }
   }
   ~edgetrimmer() {
     delete[] buckets;
@@ -481,7 +524,8 @@ public:
         }
       }
 #endif
-      sumsize += dst.storev(buckets, my);
+      sumsize += dst.storev(buckets, my, &aborted);
+      if (unlikely(aborted.load(std::memory_order_relaxed))) return;
     }
     rdtsc1 = __rdtsc();
     if (!id) printf("genUnodes round %2d size %u rdtsc: %lu\n", uorv, sumsize/BIGSIZE0, rdtsc1-rdtsc0);
@@ -540,10 +584,11 @@ public:
           small.index[uy] += SMALLSIZE;
         }
         if (unlikely(edge >> NONYZBITS != (((my+1) << YZBITS) - 1) >> NONYZBITS))
-        { printf("OOPS1: id %d ux %d y %d edge %x vs %x\n", id, ux, my, edge, ((my+1)<<YZBITS)-1); exit(0); }
+        { printf("OOPS1: id %d ux %d y %d edge %x vs %x\n", id, ux, my, edge, ((my+1)<<YZBITS)-1); aborted.store(true, std::memory_order_relaxed); return; }
       }
       u8 *degs = tdegs[id];
-      small.storeu(tbuckets+id, 0);
+      small.storeu(tbuckets+id, 0, &aborted);
+      if (unlikely(aborted.load(std::memory_order_relaxed))) return;
       dst.matrixu(ux);
       for (u32 uy = 0 ; uy < NY; uy++) {
         assert(NZ <= sizeof(zbucket8));
@@ -565,6 +610,10 @@ public:
           const u64 e = *(u64 *)rdsmall;
           edge += ((e >> ZBITS) - edge) & NONDEGMASK;
 // if (id==0) printf("id %d ux %d uy %d e %010lx pref %4x edge %x mask %x\n", id, ux, uy, e, e>>ZBITS, edge, NONDEGMASK);
+          if (unlikely(static_cast<size_t>(edges - edges0) >= NTRIMMEDZ)) {
+            aborted.store(true, std::memory_order_relaxed);
+            return;
+          }
           *edges = edge;
           const u32 z = e & ZMASK;
           *zs = z;
@@ -573,8 +622,9 @@ public:
           zs    += delta;
         }
         if (unlikely(edge >> NONDEGBITS != EDGEMASK >> NONDEGBITS))
-        { printf("OOPS2: id %d ux %d uy %d edge %x vs %x\n", id, ux, uy, edge, EDGEMASK); exit(0); }
-        assert(edges - edges0 < NTRIMMEDZ);
+        { printf("OOPS2: id %d ux %d uy %d edge %x vs %x\n", id, ux, uy, edge, EDGEMASK); aborted.store(true, std::memory_order_relaxed); return; }
+        if (unlikely(static_cast<size_t>(edges - edges0) >= NTRIMMEDZ))
+        { aborted.store(true, std::memory_order_relaxed); return; }
         const u16 *readz = tzs[id];
         const u32 *readedge = edges0;
         int64_t uy34 = (int64_t)uy << YZZBITS;
@@ -663,7 +713,8 @@ public:
           dst.index[vx] += BIGSIZE;
         }
       }
-      sumsize += dst.storeu(buckets, ux);
+      sumsize += dst.storeu(buckets, ux, &aborted);
+      if (unlikely(aborted.load(std::memory_order_relaxed))) return;
     }
     rdtsc1 = __rdtsc();
     if (!id) printf("genVnodes round %2d size %u rdtsc: %lu\n", uorv, sumsize/BIGSIZE, rdtsc1-rdtsc0);
@@ -711,10 +762,11 @@ public:
           small.index[vy] += DSTSIZE;
         }
         if (unlikely(uxyz >> YZBITS != ux))
-        { printf("OOPS3: id %d vx %d ux %d UXY %x\n", id, vx, ux, uxyz); exit(0); }
+        { printf("OOPS3: id %d vx %d ux %d UXY %x\n", id, vx, ux, uxyz); aborted.store(true, std::memory_order_relaxed); return; }
       }
       u8 *degs = tdegs[id];
-      small.storeu(tbuckets+id, 0);
+      small.storeu(tbuckets+id, 0, &aborted);
+      if (unlikely(aborted.load(std::memory_order_relaxed))) return;
       TRIMONV ? dst.matrixv(vx) : dst.matrixu(vx);
       for (u32 vy = 0 ; vy < NY; vy++) {
         const u64 vy34 = (u64)vy << YZZBITS;
@@ -741,7 +793,8 @@ public:
         if (unlikely(ux >> DSTPREFBITS != XMASK >> DSTPREFBITS))
         { printf("OOPS4: id %d vx %x ux %x vs %x\n", id, vx, ux, XMASK); }
       }
-      sumsize += TRIMONV ? dst.storev(buckets, vx) : dst.storeu(buckets, vx);
+      sumsize += TRIMONV ? dst.storev(buckets, vx, &aborted) : dst.storeu(buckets, vx, &aborted);
+      if (unlikely(aborted.load(std::memory_order_relaxed))) return;
     }
     rdtsc1 = __rdtsc();
     if (showall || (!id && !(round & (round+1))))
@@ -798,7 +851,8 @@ public:
         }
       }
       u16 *degs = (u16 *)tdegs[id];
-      small.storeu(tbuckets+id, 0);
+      small.storeu(tbuckets+id, 0, &aborted);
+      if (unlikely(aborted.load(std::memory_order_relaxed))) return;
       TRIMONV ? dst.matrixv(vx) : dst.matrixu(vx);
       u32 newnodeid = 0;
       u32 *renames = TRIMONV ? buckets[0][vx].renamev : buckets[vx][0].renameu;
@@ -844,15 +898,17 @@ public:
         }
         newnodeid += nrenames;
         if (TRIMONV && unlikely(ux >> SRCPREFBITS2 != XMASK >> SRCPREFBITS2))
-        { printf("OOPS6: id %d vx %d vy %d ux %x vs %x\n", id, vx, vy, ux, XMASK); exit(0); }
+        { printf("OOPS6: id %d vx %d vy %d ux %x vs %x\n", id, vx, vy, ux, XMASK); aborted.store(true, std::memory_order_relaxed); return; }
       }
       if (newnodeid > maxnnid)
         maxnnid = newnodeid;
-      sumsize += TRIMONV ? dst.storev(buckets, vx) : dst.storeu(buckets, vx);
+      sumsize += TRIMONV ? dst.storev(buckets, vx, &aborted) : dst.storeu(buckets, vx, &aborted);
+      if (unlikely(aborted.load(std::memory_order_relaxed))) return;
     }
     rdtsc1 = __rdtsc();
     if (showall || !id) printf("trimrename id %d round %2d size %u rdtsc: %lu maxnnid %d\n", id, round, sumsize/DSTSIZE, rdtsc1-rdtsc0, maxnnid);
-    assert(maxnnid < NYZ1);
+    if (unlikely(maxnnid >= NYZ1))
+    { aborted.store(true, std::memory_order_relaxed); return; }
     tcounts[id] = sumsize/DSTSIZE;
   }
 
@@ -893,7 +949,8 @@ public:
           dst.index[ux] += degs[vyz] ? sizeof(u32) : 0;
         }
       }
-      sumsize += TRIMONV ? dst.storev(buckets, vx) : dst.storeu(buckets, vx);
+      sumsize += TRIMONV ? dst.storev(buckets, vx, &aborted) : dst.storeu(buckets, vx, &aborted);
+      if (unlikely(aborted.load(std::memory_order_relaxed))) return;
     }
     rdtsc1 = __rdtsc();
     if (showall || (!id && !(round & (round+1))))
@@ -942,7 +999,10 @@ public:
               if (renames == endrenames) {
                 endrenames += (TRIMONV ? sizeof(yzbucket<ZBUCKETSIZE>) : sizeof(zbucket<ZBUCKETSIZE>)) / sizeof(u32);
                 renames = endrenames - NZ2;
-                assert(renames < buckets[NX][0].renameu1);
+                if (unlikely(renames >= buckets[NX][0].renameu1)) {
+                  aborted.store(true, std::memory_order_relaxed);
+                  return;
+                }
               }
             }
 // bit       25...15     14...0
@@ -954,27 +1014,43 @@ public:
       }
       if (newnodeid > maxnnid)
         maxnnid = newnodeid;
-      sumsize += TRIMONV ? dst.storev(buckets, vx) : dst.storeu(buckets, vx);
+      sumsize += TRIMONV ? dst.storev(buckets, vx, &aborted) : dst.storeu(buckets, vx, &aborted);
+      if (unlikely(aborted.load(std::memory_order_relaxed))) return;
     }
     rdtsc1 = __rdtsc();
     if (showall || !id) printf("trimrename1 id %d round %2d size %u rdtsc: %lu maxnnid %d\n", id, round, sumsize/sizeof(u32), rdtsc1-rdtsc0, maxnnid);
-    assert(maxnnid < NYZ2);
+    if (unlikely(maxnnid >= NYZ2))
+    { aborted.store(true, std::memory_order_relaxed); return; }
     tcounts[id] = sumsize/sizeof(u32);
   }
 
   void trim() {
     void *etworker(void *vp);
+    aborted.store(false, std::memory_order_relaxed);
     barry.clear();
     thread_ctx *threads = new thread_ctx[nthreads];
+    u32 created = 0;
     for (u32 t = 0; t < nthreads; t++) {
       threads[t].id = t;
       threads[t].et = this;
       int err = pthread_create(&threads[t].thread, NULL, etworker, (void *)&threads[t]);
-      assert(err == 0);
+      if (err != 0) {
+        aborted.store(true, std::memory_order_relaxed);
+        break;
+      }
+      created++;
+    }
+    if (created < nthreads) {
+      // Unblock any created workers waiting on barry? Cannot safely wait if fewer than nthreads;
+      // only join when all nthreads were spawned, else flag aborted and detach/return.
+      for (u32 t = 0; t < created; t++) {
+        pthread_detach(threads[t].thread);
+      }
+      delete[] threads;
+      return;
     }
     for (u32 t = 0; t < nthreads; t++) {
-      int err = pthread_join(threads[t].thread, NULL);
-      assert(err == 0);
+      (void)pthread_join(threads[t].thread, NULL);
     }
     delete[] threads;
   }
@@ -990,9 +1066,11 @@ public:
   void trimmer(u32 id) {
     genUnodes(id, 0);
     barrier();
+    if (unlikely(aborted.load(std::memory_order_relaxed))) return;
     genVnodes(id, 1);
     for (u32 round = 2; round < ntrims-2; round += 2) {
       barrier();
+      if (unlikely(aborted.load(std::memory_order_relaxed))) return;
       if (round < COMPRESSROUND) {
         if (round < EXPANDROUND)
           trimedges<BIGSIZE, BIGSIZE, true>(id, round);
@@ -1003,6 +1081,7 @@ public:
         trimrename<BIGGERSIZE, BIGGERSIZE, true>(id, round);
       } else trimedges1<true>(id, round);
       barrier();
+      if (unlikely(aborted.load(std::memory_order_relaxed))) return;
       if (round < COMPRESSROUND) {
         if (round+1 < EXPANDROUND)
           trimedges<BIGSIZE, BIGSIZE, false>(id, round+1);
@@ -1014,8 +1093,10 @@ public:
       } else trimedges1<false>(id, round+1);
     }
     barrier();
+    if (unlikely(aborted.load(std::memory_order_relaxed))) return;
     trimrename1<true >(id, ntrims-2);
     barrier();
+    if (unlikely(aborted.load(std::memory_order_relaxed))) return;
     trimrename1<false>(id, ntrims-1);
   }
 };
@@ -1082,11 +1163,17 @@ public:
     const u32 u1 = u2/2;
     const u32 ux = u1 >> YZ2BITS;
     u32 uyz = trimmer->buckets[ux][(u1 >> Z2BITS) & YMASK].renameu1[u1 & Z2MASK];
-    assert(uyz < NYZ1);
+    if (unlikely(uyz >= NYZ1)) {
+      trimmer->aborted.store(true, std::memory_order_relaxed);
+      return;
+    }
     const u32 v1 = v2/2;
     const u32 vx = v1 >> YZ2BITS;
     u32 vyz = trimmer->buckets[(v1 >> Z2BITS) & YMASK][vx].renamev1[v1 & Z2MASK];
-    assert(vyz < NYZ1);
+    if (unlikely(vyz >= NYZ1)) {
+      trimmer->aborted.store(true, std::memory_order_relaxed);
+      return;
+    }
 #if COMPRESSROUND > 0
     uyz = trimmer->buckets[ux][uyz >> Z1BITS].renameu[uyz & Z1MASK];
     vyz = trimmer->buckets[vyz >> Z1BITS][vx].renamev[vyz & Z1MASK];
@@ -1103,7 +1190,7 @@ public:
         return;
       }
     }
-    assert(0);
+    trimmer->aborted.store(true, std::memory_order_relaxed);
 #else
     uxymap[u >> ZBITS] = 1;
 #endif
@@ -1118,23 +1205,34 @@ public:
     while (nv--)
       recordedge(ni++, vs[nv|1], vs[(nv+1)&~1]); // u's in odd position; v's in even
     printf("\n");
+    if (unlikely(trimmer->aborted.load(std::memory_order_relaxed))) {
+      return;
+    }
     if (showcycle) {
 #ifndef SAVEEDGES
       void *matchworker(void *vp);
 
       sols.resize(sols.size() + PROOFSIZE);
       match_ctx *threads = new match_ctx[trimmer->nthreads];
+      u32 created = 0;
       for (u32 t = 0; t < trimmer->nthreads; t++) {
         threads[t].id = t;
         threads[t].solver = this;
         int err = pthread_create(&threads[t].thread, NULL, matchworker, (void *)&threads[t]);
-        assert(err == 0);
+        if (err != 0) {
+          trimmer->aborted.store(true, std::memory_order_relaxed);
+          break;
+        }
+        created++;
       }
-      for (u32 t = 0; t < trimmer->nthreads; t++) {
-        int err = pthread_join(threads[t].thread, NULL);
-        assert(err == 0);
+      for (u32 t = 0; t < created; t++) {
+        (void)pthread_join(threads[t].thread, NULL);
       }
       delete[] threads;
+      if (unlikely(trimmer->aborted.load(std::memory_order_relaxed))) {
+        sols.resize(sols.size() - PROOFSIZE);
+        return;
+      }
 #endif
       qsort(&sols[sols.size()-PROOFSIZE], PROOFSIZE, sizeof(u32), nonce_cmp);
     }
@@ -1150,7 +1248,7 @@ public:
         if (!~nu)
           printf("maximum path length exceeded\n");
         else printf("illegal %4d-cycle from node %d\n", MAXPATHLEN-nu, u0);
-        pthread_exit(NULL);
+        return CUCKOO_NIL;
       }
       us[nu++] = u;
     }
@@ -1175,15 +1273,28 @@ public:
           const u32 vxyz = (vx << YZ2BITS) | (e & YZ2MASK);
           const u32 u0 = uxyz << 1, v0 = (vxyz << 1) | 1;
           if (u0 != CUCKOO_NIL) {
-            u32 nu = path(u0, us), nv = path(v0, vs);
+            u32 nu = path(u0, us);
+            if (unlikely(nu == CUCKOO_NIL)) {
+              trimmer->aborted.store(true, std::memory_order_relaxed);
+              return;
+            }
+            u32 nv = path(v0, vs);
+            if (unlikely(nv == CUCKOO_NIL)) {
+              trimmer->aborted.store(true, std::memory_order_relaxed);
+              return;
+            }
 // printf("vx %02x ux %02x e %08x uxyz %06x vxyz %06x u0 %x v0 %x nu %d nv %d\n", vx, ux, e, uxyz, vxyz, u0, v0, nu, nv);
             if (us[nu] == vs[nv]) {
               const u32 min = nu < nv ? nu : nv;
               for (nu -= min, nv -= min; us[nu] != vs[nv]; nu++, nv++) ;
               const u32 len = nu + nv + 1;
               printf("%4d-cycle found\n", len);
-              if (len == PROOFSIZE)
+              if (len == PROOFSIZE) {
                 solution(us, nu, vs, nv);
+                if (unlikely(trimmer->aborted.load(std::memory_order_relaxed))) {
+                  return;
+                }
+              }
             } else if (nu < nv) {
               while (nu--)
                 cuckoo[us[nu+1]] = us[nu];
@@ -1204,9 +1315,17 @@ public:
   int solve() {
     assert((u64)CUCKOO_SIZE * sizeof(u32) <= trimmer->nthreads * sizeof(yzbucket<TBUCKETSIZE>));
     trimmer->trim();
+    if (unlikely(trimmer->aborted.load(std::memory_order_relaxed))) {
+      sols.clear();
+      return -1;
+    }
     cuckoo = (u32 *)trimmer->tbuckets;
     memset(cuckoo, CUCKOO_NIL, CUCKOO_SIZE * sizeof(u32));
     findcycles();
+    if (unlikely(trimmer->aborted.load(std::memory_order_relaxed))) {
+      sols.clear();
+      return -1;
+    }
     return sols.size() / PROOFSIZE;
   }
 

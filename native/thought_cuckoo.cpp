@@ -162,15 +162,28 @@ struct thought_cuckoo_ctx {
 extern "C" {
 
 thought_cuckoo_ctx* thought_cuckoo_create(uint32_t graph_size, uint32_t nthreads) {
-    if (graph_size == 29) {
-        void* m = thought_mean28_create(nthreads);
-        if (!m) return nullptr;
-        auto* ctx = new thought_cuckoo_ctx{graph_size, m, nullptr};
-        return ctx;
-    }
-    if (graph_size >= 12 && graph_size <= 24) {
-        auto* s = new SmallExactSolver(graph_size);
-        return new thought_cuckoo_ctx{graph_size, nullptr, s};
+    try {
+        if (graph_size == 29) {
+            void* m = thought_mean28_create(nthreads);
+            if (!m) return nullptr;
+            try {
+                return new thought_cuckoo_ctx{graph_size, m, nullptr};
+            } catch (...) {
+                thought_mean28_destroy(m);
+                return nullptr;
+            }
+        }
+        if (graph_size >= 12 && graph_size <= 24) {
+            auto* s = new SmallExactSolver(graph_size);
+            try {
+                return new thought_cuckoo_ctx{graph_size, nullptr, s};
+            } catch (...) {
+                delete s;
+                return nullptr;
+            }
+        }
+    } catch (...) {
+        return nullptr;
     }
     return nullptr;
 }
@@ -180,20 +193,27 @@ int thought_cuckoo_solve(thought_cuckoo_ctx* ctx,
                          uint32_t* out_sols,
                          uint32_t max_sols) {
     if (!ctx || !sha256_key) return -1;
-    if (ctx->mean28) {
-        return thought_mean28_solve(ctx->mean28, sha256_key, out_sols, max_sols);
-    }
-    if (ctx->small) {
-        return ctx->small->solve(sha256_key, out_sols, max_sols);
+    try {
+        if (ctx->mean28) {
+            return thought_mean28_solve(ctx->mean28, sha256_key, out_sols, max_sols);
+        }
+        if (ctx->small) {
+            return ctx->small->solve(sha256_key, out_sols, max_sols);
+        }
+    } catch (...) {
+        return -1;
     }
     return -1;
 }
 
 void thought_cuckoo_destroy(thought_cuckoo_ctx* ctx) {
     if (!ctx) return;
-    if (ctx->mean28) thought_mean28_destroy(ctx->mean28);
-    if (ctx->small) delete ctx->small;
-    delete ctx;
+    try {
+        if (ctx->mean28) thought_mean28_destroy(ctx->mean28);
+        if (ctx->small) delete ctx->small;
+        delete ctx;
+    } catch (...) {
+    }
 }
 
 int thought_cuckoo_verify(const uint32_t nonces[THOUGHT_CUCKOO_PROOFSIZE],
