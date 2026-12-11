@@ -33,6 +33,12 @@
 // BIGEPS=5/64 raises headroom to 10.0 sigma (<1e-19/graph) for +32 MB RAM.
 #define BIGEPS 5/64
 #endif
+#ifndef TRIMFRAC256
+// Similarly, at EDGEBITS=28 (NZ=16384), default TRIMFRAC256=176 gives only
+// 6.38 sigma on round-1 surviving edges (~1 overflow per ~200k graphs).
+// TRIMFRAC256=208 raises NTRIMMEDZ to 13312 (20.8 sigma) for +12 KB/thread.
+#define TRIMFRAC256 208
+#endif
 #ifndef PROOFSIZE
 #define PROOFSIZE 42
 #endif
