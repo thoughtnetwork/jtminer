@@ -82,6 +82,7 @@ public class Miner implements Observer
   private static final String              CONFIG_OPTION       = "config";
   private static final String              VOTING_OPTION       = "vote";
   private static final String              SCRIPT_OPTION       = "script";
+  private static final String              MINE_V1_OPTION      = "mine-v1";
   /** Longpoll client */
   private Poller                           poller;
   /** Performance metrics */
@@ -111,6 +112,7 @@ public class Miner implements Observer
   protected boolean                        moreElectricity;
   protected int                            nThreads;
   protected String                         script;
+  protected boolean                        mineV1              = false;
 
   /** Connection for solvers */
   private ThoughtRPCClient                 client;
@@ -133,6 +135,7 @@ public class Miner implements Observer
     options.addOption("v", VOTING_OPTION, true, "Comma separated list of BIP-9 soft fork voting bits to set in mined blocks.");
     options.addOption("s", SCRIPT_OPTION, true, "Add an optional script to the generated coinbase transaction.  Can be used to 'sign' mined coinbase.");
     options.addOption("g", GRAPHSIZE_PROPERTY, true, "Override Cuckoo v2 graphSize (default: auto-detected from getblocktemplate).");
+    options.addOption(null, MINE_V1_OPTION, false, "Allow mining legacy Cuckoo v1 blocks (default: idle at 0% CPU until Cuckoo v2 activates).");
 
     Console.setLevel(debugLevel);
   }
@@ -144,8 +147,14 @@ public class Miner implements Observer
 
   protected Miner(String host, int port, String user, String pass, String coinbase, int nThread, List<Integer> voteBits, String script, int overrideGraphSize)
   {
+    this(host, port, user, pass, coinbase, nThread, voteBits, script, overrideGraphSize, false);
+  }
+
+  protected Miner(String host, int port, String user, String pass, String coinbase, int nThread, List<Integer> voteBits, String script, int overrideGraphSize, boolean mineV1)
+  {
     Console.output(String.format("@|bg_blue,fg_white jtminer %s: A Java block miner for Thought Network.|@", VERSION));
     Miner.instance = this;
+    this.mineV1 = mineV1;
     if (nThread < 1)
     {
       throw new IllegalArgumentException("Invalid number of threads: " + nThread);
@@ -316,7 +325,11 @@ public class Miner implements Observer
       long currentSolutions = totalSolutions - lastWorkSolutions;
       Work w = curWork;
       boolean isV2 = (w != null && w.isCuckooV2());
-      if (currentGraphs > 0L || (isV2 && currentCycles == 0L))
+      if (w != null && !isV2 && !mineV1 && currentCycles == 0L && currentGraphs == 0L)
+      {
+        // Quiet while idling for Cuckoo v2 activation (avoid 0.00 kilocycles/sec spam)
+      }
+      else if (currentGraphs > 0L || (isV2 && currentCycles == 0L))
       {
         double gps = (currentGraphs * 1000.0) / elapsedMs;
         Console.output(String.format("%d graphs, %d solutions, %d errors, %.2f graphs/sec",
@@ -349,6 +362,7 @@ public class Miner implements Observer
 
     NativeMeanSolver nativeSolver = null;
     SHA256d nativeHasher = new SHA256d(32);
+    long lastIdleLogHeight = -1L;
 
     try
     {
@@ -429,7 +443,27 @@ public class Miner implements Observer
             continue;
           }
 
-          // Pre-fork Cuckoo v1 Java solver path (unchanged for smooth fork transition)
+          // Pre-fork Cuckoo v1 handling: idle at ~0% CPU by default until SPORK_25 activates Cuckoo v2
+          if (!mineV1)
+          {
+            long h = activeWork.height;
+            if (h != lastIdleLogHeight)
+            {
+              lastIdleLogHeight = h;
+              Console.output(String.format("@|yellow Waiting for Cuckoo v2 activation (block %d is cuckoo v1; idle - pass --mine-v1 to mine legacy v1)|@", h));
+            }
+            try
+            {
+              Thread.sleep(2000);
+            }
+            catch (InterruptedException e)
+            {
+              // quiet
+            }
+            continue;
+          }
+
+          // Opt-in legacy Cuckoo v1 Java solver path (--mine-v1)
           ArrayList<Thread> threads = new ArrayList<Thread>(nThreads);
           Console.debug("Starting " + nThreads + " solvers.", 2);
 
@@ -557,6 +591,10 @@ public class Miner implements Observer
       {
         props.setProperty(GRAPHSIZE_PROPERTY, commandLine.getOptionValue(GRAPHSIZE_PROPERTY));
       }
+      if (commandLine.hasOption(MINE_V1_OPTION))
+      {
+        props.setProperty(MINE_V1_OPTION, "true");
+      }
       
       host = props.getProperty(HOST_PROPERTY, DEFAULT_HOST);
       port = Integer.parseInt(props.getProperty(PORT_PROPERTY, DEFAULT_PORT));
@@ -565,6 +603,7 @@ public class Miner implements Observer
       coinbase = props.getProperty(COINBASE_PROPERTY);
       script = props.getProperty(SCRIPT_PROPERTY);
       int overrideGraphSize = Integer.parseInt(props.getProperty(GRAPHSIZE_PROPERTY, "0"));
+      boolean mineV1 = Boolean.parseBoolean(props.getProperty(MINE_V1_OPTION, "false"));
       if (null == coinbase)
       {
         Console.output("@|red No coinbase address specified.|@");
@@ -590,7 +629,7 @@ public class Miner implements Observer
         }     
       }
       
-      Miner miner = new Miner(host, port, user, pass, coinbase, nThread, voting, script, overrideGraphSize);
+      Miner miner = new Miner(host, port, user, pass, coinbase, nThread, voting, script, overrideGraphSize, mineV1);
       miner.run();
       Console.end();
     }
